@@ -72,6 +72,38 @@ pub fn search_icon(alpha: f32) -> Svg<'static> {
         })
 }
 
+pub fn calculator_icon(alpha: f32) -> Svg<'static> {
+    svg(svg::Handle::from_memory(CALCULATOR_SVG))
+        .width(Length::Fixed(24.0))
+        .height(Length::Fixed(24.0))
+        .opacity(alpha)
+}
+
+pub fn copy_icon(alpha: f32) -> Svg<'static> {
+    svg(svg::Handle::from_memory(COPY_SVG))
+        .width(Length::Fixed(16.0))
+        .height(Length::Fixed(16.0))
+        .opacity(alpha)
+        .style(move |_theme, _status| svg::Style {
+            color: Some(Color::from_rgba(0.82, 0.82, 0.85, alpha)),
+        })
+}
+
+const CALCULATOR_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <rect x="3" y="2" width="18" height="20" rx="4" fill="#2A2A2D" stroke="#525258" stroke-width="1.2"/>
+  <rect x="5.8" y="4.8" width="12.4" height="4.4" rx="1.2" fill="#E5E7EB"/>
+  <circle cx="7.6" cy="12.6" r="1.35" fill="#9CA3AF"/>
+  <circle cx="12" cy="12.6" r="1.35" fill="#9CA3AF"/>
+  <circle cx="7.6" cy="16.4" r="1.35" fill="#9CA3AF"/>
+  <circle cx="12" cy="16.4" r="1.35" fill="#9CA3AF"/>
+  <rect x="14.9" y="11.2" width="3.2" height="6.6" rx="1.2" fill="#F59E0B"/>
+</svg>"##;
+
+const COPY_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="9" y="9" width="11" height="11" rx="2"/>
+  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+</svg>"##;
+
 const SEARCH_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
   <circle cx="11" cy="11" r="7"/>
   <path d="M20 20l-4.2-4.2"/>

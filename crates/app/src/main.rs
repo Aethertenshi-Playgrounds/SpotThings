@@ -16,8 +16,9 @@ use iced::{
     window,
 };
 use spotthings_core::{
-    AppEntry, IndexConfig, PathArena, SearchEngine, SearchItemKind, UnifiedResult, build_index,
-    clean_exec_args, default_cache_path, discover_apps, discover_roots, load_arena, save_arena,
+    AppEntry, CalcResult, IndexConfig, PathArena, SearchEngine, SearchItemKind, UnifiedResult,
+    build_index, clean_exec_args, default_cache_path, discover_apps, discover_roots, evaluate_calc,
+    load_arena, save_arena,
 };
 
 const SEARCH_INPUT_ID: &str = "spotthings-search-input";
@@ -25,6 +26,8 @@ const MAX_RESULTS: usize = 30;
 const BASE_CARD_WIDTH: f32 = 800.0;
 const ROW_ESTIMATED_HEIGHT: f32 = 56.0;
 const MAX_LIST_HEIGHT: f32 = 448.0;
+const CALC_CARD_HEIGHT: f32 = 88.0;
+const MAX_DRAWER_HEIGHT: f32 = 500.0;
 const FOOTER_HEIGHT: f32 = 44.0;
 const EMPTY_DRAWER_HEIGHT: f32 = 96.0;
 const OPEN_DURATION: Duration = Duration::from_millis(200);
@@ -193,6 +196,7 @@ enum Message {
     SelectPrev,
     ActivateSelected,
     ActivateIndex(usize),
+    CopyCalc,
     Hide,
     Unfocused,
     Quit,
@@ -207,6 +211,8 @@ struct SpotThings {
     drawer_height: HeightTween,
     now: Instant,
     query: String,
+    calc: Option<CalcResult>,
+    calc_focused: bool,
     apps: Vec<AppEntry>,
     arena: PathArena,
     engine: SearchEngine,
@@ -249,6 +255,8 @@ impl SpotThings {
             drawer_height: HeightTween::static_at(0.0, now),
             now,
             query: String::new(),
+            calc: None,
+            calc_focused: false,
             apps,
             arena,
             engine: SearchEngine::new(),
@@ -334,6 +342,8 @@ impl SpotThings {
                     self.window_id = None;
                     self.visible = false;
                     self.query.clear();
+                    self.calc = None;
+                    self.calc_focused = false;
                     self.results.clear();
                     self.selected = 0;
                     self.anim = AnimState::Open;
@@ -358,6 +368,8 @@ impl SpotThings {
                         if now.saturating_duration_since(started) >= CLOSE_DURATION {
                             self.visible = false;
                             self.query.clear();
+                            self.calc = None;
+                            self.calc_focused = false;
                             self.results.clear();
                             self.selected = 0;
                             self.anim = AnimState::Open;
@@ -375,21 +387,51 @@ impl SpotThings {
                 }
             }
             Message::SelectNext => {
-                if !self.results.is_empty() {
+                if self.calc_focused {
+                    if !self.results.is_empty() {
+                        self.calc_focused = false;
+                        self.selected = 0;
+                    }
+                } else if !self.results.is_empty() {
                     self.selected = (self.selected + 1).min(self.results.len() - 1);
                 }
                 Task::none()
             }
             Message::SelectPrev => {
+                if self.calc_focused {
+                    return Task::none();
+                }
                 if self.selected > 0 {
                     self.selected -= 1;
+                } else if self.calc.is_some() {
+                    self.calc_focused = true;
+                }
+                Task::none()
+            }
+            Message::CopyCalc => {
+                if !matches!(self.anim, AnimState::Closing { .. })
+                    && let Some(calc) = &self.calc
+                {
+                    let raw = calc.raw.clone();
+                    let clip_task = copy_to_clipboard(&raw);
+                    self.begin_close();
+                    return clip_task;
                 }
                 Task::none()
             }
             Message::ActivateSelected => {
-                if !matches!(self.anim, AnimState::Closing { .. })
-                    && let Some(item) = self.results.get(self.selected)
+                if matches!(self.anim, AnimState::Closing { .. }) {
+                    return Task::none();
+                }
+                if self.calc_focused
+                    && let Some(calc) = &self.calc
                 {
+                    let raw = calc.raw.clone();
+                    let clip_task = copy_to_clipboard(&raw);
+                    self.begin_close();
+                    return clip_task;
+                }
+                if let Some(item) = self.results.get(self.selected) {
                     activate_item(&item.kind);
                     self.begin_close();
                 }
@@ -429,6 +471,8 @@ impl SpotThings {
     }
 
     fn run_search(&mut self) {
+        self.calc = evaluate_calc(&self.query);
+        self.calc_focused = self.calc.is_some();
         self.results = self
             .engine
             .search_all(&self.apps, &self.arena, &self.query, MAX_RESULTS);
@@ -438,6 +482,12 @@ impl SpotThings {
         self.now = now;
         let target_height = if self.query.trim().is_empty() {
             0.0
+        } else if self.calc.is_some() && self.results.is_empty() {
+            CALC_CARD_HEIGHT + FOOTER_HEIGHT
+        } else if self.calc.is_some() {
+            let list_height =
+                ((self.results.len() as f32) * ROW_ESTIMATED_HEIGHT + 16.0).min(MAX_LIST_HEIGHT);
+            (CALC_CARD_HEIGHT + list_height + FOOTER_HEIGHT).min(MAX_DRAWER_HEIGHT)
         } else if self.results.is_empty() {
             EMPTY_DRAWER_HEIGHT
         } else {
@@ -532,7 +582,29 @@ impl SpotThings {
                 selection: Color::from_rgba(0.298, 0.545, 0.961, 0.35 * alpha),
             });
 
-        let search_trailing: Element<'_, Message> = if self.indexing && !has_query {
+        let search_trailing: Element<'_, Message> = if let Some(calc) = &self.calc {
+            row![
+                container(
+                    text(format!("= {}", calc.display))
+                        .size(16)
+                        .color(text_secondary(alpha))
+                )
+                .padding([4, 10])
+                .style(move |_theme| container::Style {
+                    background: Some(Background::Color(surface_keycap(alpha))),
+                    border: Border {
+                        color: hairline_strong(alpha),
+                        width: 1.0,
+                        radius: Radius::from(8.0),
+                    },
+                    ..Default::default()
+                }),
+                icons::calculator_icon(alpha),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into()
+        } else if self.indexing && !has_query {
             text("Indexing...")
                 .size(12)
                 .color(text_muted(alpha))
@@ -562,19 +634,92 @@ impl SpotThings {
                     ..Default::default()
                 });
 
-            let body: Element<'_, Message> = if self.results.is_empty() {
-                container(text("No matches").size(14).color(text_muted(alpha)))
+            let calc_section: Option<Element<'_, Message>> = self.calc.as_ref().map(|calc| {
+                let is_focused = self.calc_focused;
+                let copy_badge = container(icons::copy_icon(alpha))
+                    .width(Length::Fixed(32.0))
+                    .height(Length::Fixed(32.0))
+                    .center_x(Length::Fixed(32.0))
+                    .center_y(Length::Fixed(32.0))
+                    .style(move |_theme| container::Style {
+                        background: Some(Background::Color(surface_keycap(alpha))),
+                        border: Border {
+                            color: hairline_strong(alpha),
+                            width: 1.0,
+                            radius: Radius::from(16.0),
+                        },
+                        ..Default::default()
+                    });
+
+                let calc_row = row![
+                    column![
+                        text(format!("{} =", calc.expression))
+                            .size(12)
+                            .color(text_secondary(alpha)),
+                        text(calc.display.clone())
+                            .size(24)
+                            .color(text_primary(alpha)),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    copy_badge,
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center);
+
+                let calc_btn = button(calc_row)
                     .width(Length::Fill)
-                    .height(Length::Fill)
-                    .padding([16, 20])
+                    .padding([12, 16])
+                    .on_press(Message::CopyCalc)
+                    .style(move |_theme, status| {
+                        let bg = if is_focused || matches!(status, button::Status::Hovered) {
+                            surface_raised(alpha)
+                        } else {
+                            Color::from_rgba(0.125, 0.125, 0.133, alpha)
+                        };
+                        button::Style {
+                            background: Some(Background::Color(bg)),
+                            text_color: text_primary(alpha),
+                            border: Border {
+                                radius: Radius::from(10.0),
+                                width: 1.0,
+                                color: if is_focused {
+                                    hairline_strong(alpha)
+                                } else {
+                                    hairline(alpha)
+                                },
+                            },
+                            ..Default::default()
+                        }
+                    });
+
+                container(calc_btn)
+                    .width(Length::Fill)
+                    .padding([10, 12])
                     .into()
+            });
+
+            let body: Element<'_, Message> = if self.results.is_empty() {
+                if let Some(calc_el) = calc_section {
+                    container(calc_el)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .into()
+                } else {
+                    container(text("No matches").size(14).color(text_muted(alpha)))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .padding([16, 20])
+                        .into()
+                }
             } else {
+                let calc_focused = self.calc_focused;
                 let rows = self
                     .results
                     .iter()
                     .enumerate()
                     .fold(column![].spacing(4), |col, (idx, item)| {
-                        let is_selected = idx == self.selected;
+                        let is_selected = !calc_focused && idx == self.selected;
                         let icon_kind = match &item.kind {
                             SearchItemKind::App {
                                 is_terminal_app, ..
@@ -679,7 +824,7 @@ impl SpotThings {
                         col.push(row_btn)
                     });
 
-                scrollable(container(rows).padding([8, 8]))
+                let list_el = scrollable(container(rows).padding([8, 8]))
                     .height(Length::Fill)
                     .direction(scrollable::Direction::Vertical(
                         scrollable::Scrollbar::new()
@@ -721,8 +866,16 @@ impl SpotThings {
                             },
                             gap: None,
                         }
-                    })
-                    .into()
+                    });
+
+                if let Some(calc_el) = calc_section {
+                    column![calc_el, list_el]
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .into()
+                } else {
+                    list_el.into()
+                }
             };
 
             let left_status = if self.indexing {
@@ -874,6 +1027,31 @@ fn format_count(n: usize) -> String {
         out.push(b as char);
     }
     out
+}
+
+fn copy_to_clipboard(text_value: &str) -> Task<Message> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write;
+        use std::process::Stdio;
+        let spawned = Command::new("xclip")
+            .args(["-selection", "clipboard"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .or_else(|_| {
+                Command::new("xsel")
+                    .args(["--clipboard", "--input"])
+                    .stdin(Stdio::piped())
+                    .spawn()
+            });
+        if let Ok(mut child) = spawned
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            let _ = stdin.write_all(text_value.as_bytes());
+        }
+    }
+
+    iced::clipboard::write(text_value.to_owned())
 }
 
 fn activate_item(kind: &SearchItemKind) {
