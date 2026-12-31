@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use iced::border::Radius;
 use iced::event::{self, Event};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
-use iced::widget::{button, column, container, mouse_area, row, scrollable, text, text_input};
+use iced::widget::{
+    button, column, container, mouse_area, row, scrollable, stack, text, text_input,
+};
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Shadow, Size, Subscription, Task, Theme,
     window,
@@ -20,10 +22,14 @@ use spotthings_core::{
 
 const SEARCH_INPUT_ID: &str = "spotthings-search-input";
 const MAX_RESULTS: usize = 30;
+const BASE_CARD_WIDTH: f32 = 800.0;
 const ROW_ESTIMATED_HEIGHT: f32 = 56.0;
 const MAX_LIST_HEIGHT: f32 = 448.0;
-const OPEN_DURATION: Duration = Duration::from_millis(160);
-const CLOSE_DURATION: Duration = Duration::from_millis(120);
+const FOOTER_HEIGHT: f32 = 44.0;
+const EMPTY_DRAWER_HEIGHT: f32 = 96.0;
+const OPEN_DURATION: Duration = Duration::from_millis(200);
+const CLOSE_DURATION: Duration = Duration::from_millis(160);
+const EXPAND_DURATION: Duration = Duration::from_millis(250);
 
 // Graphite dark neutral ramp (unslop tokens)
 fn surface_card(alpha: f32) -> Color {
@@ -67,7 +73,7 @@ fn main() -> iced::Result {
 
 fn window_settings(visible: bool) -> window::Settings {
     window::Settings {
-        size: Size::new(880.0, 624.0),
+        size: Size::new(960.0, 680.0),
         position: window::Position::Centered,
         decorations: false,
         transparent: true,
@@ -112,6 +118,66 @@ impl AnimState {
             }
         }
     }
+
+    /// Scale factor: `1.15x -> 1.0x` on open, `1.0x -> 0.85x` on close.
+    fn scale(&self, now: Instant) -> f32 {
+        match *self {
+            AnimState::Open => 1.0,
+            AnimState::Opening { started } => {
+                let t = (now.saturating_duration_since(started).as_secs_f32()
+                    / OPEN_DURATION.as_secs_f32())
+                .clamp(0.0, 1.0);
+                1.15 - 0.15 * Self::ease_out_cubic(t)
+            }
+            AnimState::Closing { started } => {
+                let t = (now.saturating_duration_since(started).as_secs_f32()
+                    / CLOSE_DURATION.as_secs_f32())
+                .clamp(0.0, 1.0);
+                1.0 - 0.15 * Self::ease_out_cubic(t)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HeightTween {
+    from: f32,
+    to: f32,
+    started: Instant,
+}
+
+impl HeightTween {
+    fn static_at(value: f32, now: Instant) -> Self {
+        Self {
+            from: value,
+            to: value,
+            started: now,
+        }
+    }
+
+    fn value(&self, now: Instant) -> f32 {
+        if (self.to - self.from).abs() <= 0.5 {
+            return self.to;
+        }
+        let t = (now.saturating_duration_since(self.started).as_secs_f32()
+            / EXPAND_DURATION.as_secs_f32())
+        .clamp(0.0, 1.0);
+        self.from + (self.to - self.from) * AnimState::ease_out_cubic(t)
+    }
+
+    fn is_active(&self, now: Instant) -> bool {
+        (self.to - self.from).abs() > 0.5
+            && now.saturating_duration_since(self.started) < EXPAND_DURATION
+    }
+
+    fn set_target(&mut self, target: f32, now: Instant) {
+        if (target - self.to).abs() > 0.5 {
+            let current = self.value(now);
+            self.from = current;
+            self.to = target;
+            self.started = now;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +196,7 @@ enum Message {
     Hide,
     Unfocused,
     Quit,
+    Noop,
 }
 
 struct SpotThings {
@@ -137,6 +204,7 @@ struct SpotThings {
     visible: bool,
     once_mode: bool,
     anim: AnimState,
+    drawer_height: HeightTween,
     now: Instant,
     query: String,
     apps: Vec<AppEntry>,
@@ -178,6 +246,7 @@ impl SpotThings {
             } else {
                 AnimState::Open
             },
+            drawer_height: HeightTween::static_at(0.0, now),
             now,
             query: String::new(),
             apps,
@@ -229,6 +298,7 @@ impl SpotThings {
                     self.visible = true;
                     self.now = now;
                     self.anim = AnimState::Opening { started: now };
+                    self.drawer_height = HeightTween::static_at(0.0, now);
                     if let Some(id) = self.window_id {
                         return Task::batch([
                             window::change_mode(id, window::Mode::Windowed),
@@ -260,12 +330,15 @@ impl SpotThings {
             }
             Message::WindowClosed(id) => {
                 if self.window_id == Some(id) {
+                    let now = Instant::now();
                     self.window_id = None;
                     self.visible = false;
                     self.query.clear();
                     self.results.clear();
                     self.selected = 0;
                     self.anim = AnimState::Open;
+                    self.drawer_height = HeightTween::static_at(0.0, now);
+                    self.now = now;
                     if self.once_mode {
                         return iced::exit();
                     }
@@ -288,6 +361,7 @@ impl SpotThings {
                             self.results.clear();
                             self.selected = 0;
                             self.anim = AnimState::Open;
+                            self.drawer_height = HeightTween::static_at(0.0, now);
                             if self.once_mode {
                                 return iced::exit();
                             }
@@ -342,6 +416,7 @@ impl SpotThings {
                 Task::none()
             }
             Message::Quit => iced::exit(),
+            Message::Noop => Task::none(),
         }
     }
 
@@ -358,6 +433,19 @@ impl SpotThings {
             .engine
             .search_all(&self.apps, &self.arena, &self.query, MAX_RESULTS);
         self.selected = 0;
+
+        let now = Instant::now();
+        self.now = now;
+        let target_height = if self.query.trim().is_empty() {
+            0.0
+        } else if self.results.is_empty() {
+            EMPTY_DRAWER_HEIGHT
+        } else {
+            let list_height =
+                ((self.results.len() as f32) * ROW_ESTIMATED_HEIGHT + 16.0).min(MAX_LIST_HEIGHT);
+            list_height + FOOTER_HEIGHT
+        };
+        self.drawer_height.set_target(target_height, now);
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -399,11 +487,13 @@ impl SpotThings {
 
         let close_sub = window::close_events().map(Message::WindowClosed);
 
-        let anim_sub = if self.visible && self.anim.is_animating() {
-            window::frames().map(Message::Tick)
-        } else {
-            Subscription::none()
-        };
+        let anim_sub =
+            if self.visible && (self.anim.is_animating() || self.drawer_height.is_active(self.now))
+            {
+                window::frames().map(Message::Tick)
+            } else {
+                Subscription::none()
+            };
 
         Subscription::batch([hotkey_sub, events_sub, close_sub, anim_sub])
     }
@@ -415,10 +505,13 @@ impl SpotThings {
                 .height(Length::Fill)
                 .into();
         }
-        let progress = self.anim.progress(self.now);
-        let alpha = progress.clamp(0.0, 1.0);
-        // 4px grid: 24px -> 16px during open animation
-        let outer_pad = ((1.0 - progress) * 8.0 + 16.0).round() as u16;
+
+        let alpha = self.anim.progress(self.now).clamp(0.0, 1.0);
+        let scale = self.anim.scale(self.now);
+        let card_width = (BASE_CARD_WIDTH * scale).round();
+        let bar_v_pad = (16.0 * scale).round().max(8.0) as u16;
+        let bar_h_pad = (20.0 * scale).round().max(12.0) as u16;
+        let current_drawer = self.drawer_height.value(self.now);
         let has_query = !self.query.trim().is_empty();
 
         let input = text_input("Search", &self.query)
@@ -456,11 +549,11 @@ impl SpotThings {
                 .align_y(Alignment::Center),
         )
         .width(Length::Fill)
-        .padding([16, 20]);
+        .padding([bar_v_pad, bar_h_pad]);
 
         let mut card_content = column![search_bar].width(Length::Fill);
 
-        if has_query {
+        if current_drawer >= 1.0 {
             let divider = container(text(""))
                 .width(Length::Fill)
                 .height(1)
@@ -468,17 +561,14 @@ impl SpotThings {
                     background: Some(Background::Color(hairline(alpha))),
                     ..Default::default()
                 });
-            card_content = card_content.push(divider);
 
-            if self.results.is_empty() {
-                let empty = container(text("No matches").size(14).color(text_muted(alpha)))
+            let body: Element<'_, Message> = if self.results.is_empty() {
+                container(text("No matches").size(14).color(text_muted(alpha)))
                     .width(Length::Fill)
-                    .padding([16, 20]);
-                card_content = card_content.push(empty);
+                    .height(Length::Fill)
+                    .padding([16, 20])
+                    .into()
             } else {
-                let list_height =
-                    ((self.results.len() as f32) * ROW_ESTIMATED_HEIGHT + 16.0).min(MAX_LIST_HEIGHT);
-
                 let rows = self
                     .results
                     .iter()
@@ -589,8 +679,8 @@ impl SpotThings {
                         col.push(row_btn)
                     });
 
-                let list = scrollable(container(rows).padding([8, 8]))
-                    .height(Length::Fixed(list_height))
+                scrollable(container(rows).padding([8, 8]))
+                    .height(Length::Fill)
                     .direction(scrollable::Direction::Vertical(
                         scrollable::Scrollbar::new()
                             .width(6)
@@ -631,10 +721,9 @@ impl SpotThings {
                             },
                             gap: None,
                         }
-                    });
-
-                card_content = card_content.push(list);
-            }
+                    })
+                    .into()
+            };
 
             let left_status = if self.indexing {
                 format!("{} apps · Indexing files", format_count(self.apps.len()))
@@ -683,7 +772,9 @@ impl SpotThings {
                 .align_y(Alignment::Center),
             )
             .width(Length::Fill)
-            .padding([12, 20]);
+            .height(Length::Fixed(FOOTER_HEIGHT))
+            .padding([0, 20])
+            .center_y(Length::Fixed(FOOTER_HEIGHT));
 
             let footer_divider = container(text(""))
                 .width(Length::Fill)
@@ -693,32 +784,50 @@ impl SpotThings {
                     ..Default::default()
                 });
 
-            card_content = card_content.push(footer_divider).push(footer);
+            let drawer_inner = column![body, footer_divider, footer]
+                .width(Length::Fill)
+                .height(Length::Fill);
+
+            let drawer = container(drawer_inner)
+                .width(Length::Fill)
+                .height(Length::Fixed((current_drawer * scale).max(1.0)))
+                .clip(true);
+
+            card_content = card_content.push(divider).push(drawer);
         }
 
         let card = container(card_content)
-            .width(Length::Fill)
+            .width(Length::Fixed(card_width))
             .height(Length::Shrink)
             .style(move |_theme| container::Style {
                 background: Some(Background::Color(surface_card(alpha))),
                 border: Border {
                     color: hairline_strong(alpha),
                     width: 1.0,
-                    radius: Radius::from(16.0),
+                    radius: Radius::from(16.0 * scale),
                 },
                 shadow: Shadow::default(),
                 ..Default::default()
             });
 
-        // Click transparent space below the compact card to dismiss
-        let dismiss_area = mouse_area(container(text("")).width(Length::Fill).height(Length::Fill))
-            .on_press(Message::Hide);
+        // Prevent clicks inside the card from dismissing it via the backdrop.
+        let card_guard = mouse_area(card).on_press(Message::Noop);
 
-        container(column![card, dismiss_area].height(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(outer_pad)
-            .into()
+        let dismiss_backdrop =
+            mouse_area(container(text("")).width(Length::Fill).height(Length::Fill))
+                .on_press(Message::Hide);
+
+        stack![
+            dismiss_backdrop,
+            container(card_guard)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
 }
 
@@ -805,17 +914,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn opening_and_closing_progress_curves() {
+    fn opening_and_closing_progress_and_scale_curves() {
         let t0 = Instant::now();
         let opening = AnimState::Opening { started: t0 };
         assert!((opening.progress(t0) - 0.0).abs() < 0.001);
         assert!((opening.progress(t0 + OPEN_DURATION) - 1.0).abs() < 0.001);
+        assert!((opening.scale(t0) - 1.15).abs() < 0.001);
+        assert!((opening.scale(t0 + OPEN_DURATION) - 1.0).abs() < 0.001);
 
         let closing = AnimState::Closing { started: t0 };
         assert!((closing.progress(t0) - 1.0).abs() < 0.001);
         assert!((closing.progress(t0 + CLOSE_DURATION) - 0.0).abs() < 0.001);
+        assert!((closing.scale(t0) - 1.0).abs() < 0.001);
+        assert!((closing.scale(t0 + CLOSE_DURATION) - 0.85).abs() < 0.001);
 
         assert!((AnimState::Open.progress(t0) - 1.0).abs() < 0.001);
+        assert!((AnimState::Open.scale(t0) - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn height_tween_interpolates_over_250ms() {
+        let t0 = Instant::now();
+        let mut tween = HeightTween::static_at(0.0, t0);
+        assert!(!tween.is_active(t0));
+
+        tween.set_target(200.0, t0);
+        assert!(tween.is_active(t0));
+        assert!((tween.value(t0) - 0.0).abs() < 0.001);
+        let mid = tween.value(t0 + Duration::from_millis(125));
+        assert!(mid > 100.0 && mid < 200.0);
+        assert!((tween.value(t0 + EXPAND_DURATION) - 200.0).abs() < 0.001);
+        assert!(!tween.is_active(t0 + EXPAND_DURATION));
     }
 
     #[test]
