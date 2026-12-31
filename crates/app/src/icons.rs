@@ -57,22 +57,22 @@ pub fn file_icon(kind: IconKind, alpha: f32) -> Svg<'static> {
     };
 
     svg(svg::Handle::from_memory(bytes))
-        .width(Length::Fixed(26.0))
-        .height(Length::Fixed(26.0))
+        .width(Length::Fixed(24.0))
+        .height(Length::Fixed(24.0))
         .opacity(alpha)
 }
 
 pub fn search_icon(alpha: f32) -> Svg<'static> {
     svg(svg::Handle::from_memory(SEARCH_SVG))
-        .width(Length::Fixed(20.0))
-        .height(Length::Fixed(20.0))
+        .width(Length::Fixed(18.0))
+        .height(Length::Fixed(18.0))
         .opacity(alpha)
         .style(move |_theme, _status| svg::Style {
-            color: Some(Color::from_rgba(0.68, 0.72, 0.80, 0.9 * alpha)),
+            color: Some(Color::from_rgba(0.522, 0.522, 0.545, alpha)),
         })
 }
 
-const SEARCH_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+const SEARCH_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
   <circle cx="11" cy="11" r="7"/>
   <path d="M20 20l-4.2-4.2"/>
 </svg>"##;

@@ -20,7 +20,36 @@ use spotthings_core::{
 const SEARCH_INPUT_ID: &str = "spotthings-search-input";
 const MAX_RESULTS: usize = 30;
 const OPEN_DURATION: Duration = Duration::from_millis(160);
-const CLOSE_DURATION: Duration = Duration::from_millis(110);
+const CLOSE_DURATION: Duration = Duration::from_millis(120);
+
+// Graphite dark neutral ramp (unslop tokens)
+fn surface_card(alpha: f32) -> Color {
+    Color::from_rgba(0.098, 0.098, 0.106, 0.97 * alpha) // #19191b
+}
+fn surface_raised(alpha: f32) -> Color {
+    Color::from_rgba(0.137, 0.137, 0.145, alpha) // #232325
+}
+fn surface_keycap(alpha: f32) -> Color {
+    Color::from_rgba(0.165, 0.165, 0.176, alpha) // #2a2a2d
+}
+fn text_primary(alpha: f32) -> Color {
+    Color::from_rgba(0.929, 0.929, 0.929, alpha) // #ededed
+}
+fn text_secondary(alpha: f32) -> Color {
+    Color::from_rgba(0.631, 0.631, 0.651, alpha) // #a1a1a6
+}
+fn text_muted(alpha: f32) -> Color {
+    Color::from_rgba(0.522, 0.522, 0.545, alpha) // #85858b
+}
+fn hairline(alpha: f32) -> Color {
+    Color::from_rgba(0.929, 0.929, 0.929, 0.08 * alpha)
+}
+fn hairline_strong(alpha: f32) -> Color {
+    Color::from_rgba(0.929, 0.929, 0.929, 0.13 * alpha)
+}
+fn accent(alpha: f32) -> Color {
+    Color::from_rgba(0.298, 0.545, 0.961, alpha) // #4c8bf5
+}
 
 fn main() -> iced::Result {
     iced::daemon(SpotThings::title, SpotThings::update, SpotThings::view)
@@ -28,14 +57,14 @@ fn main() -> iced::Result {
         .theme(SpotThings::theme)
         .style(|_state, _theme| iced::daemon::Appearance {
             background_color: Color::TRANSPARENT,
-            text_color: Color::from_rgb(0.93, 0.94, 0.96),
+            text_color: text_primary(1.0),
         })
         .run_with(SpotThings::new)
 }
 
 fn window_settings() -> window::Settings {
     window::Settings {
-        size: Size::new(860.0, 620.0),
+        size: Size::new(880.0, 624.0),
         position: window::Position::Centered,
         decorations: false,
         transparent: true,
@@ -58,6 +87,10 @@ impl AnimState {
         matches!(self, AnimState::Opening { .. } | AnimState::Closing { .. })
     }
 
+    fn ease_out_cubic(t: f32) -> f32 {
+        1.0 - (1.0 - t).powi(3)
+    }
+
     fn progress(&self, now: Instant) -> f32 {
         match *self {
             AnimState::Open => 1.0,
@@ -65,15 +98,13 @@ impl AnimState {
                 let t = (now.saturating_duration_since(started).as_secs_f32()
                     / OPEN_DURATION.as_secs_f32())
                 .clamp(0.0, 1.0);
-                // Ease-out cubic
-                1.0 - (1.0 - t).powi(3)
+                Self::ease_out_cubic(t)
             }
             AnimState::Closing { started } => {
                 let t = (now.saturating_duration_since(started).as_secs_f32()
                     / CLOSE_DURATION.as_secs_f32())
                 .clamp(0.0, 1.0);
-                // Ease-in quadratic
-                1.0 - t.powi(2)
+                1.0 - Self::ease_out_cubic(t)
             }
         }
     }
@@ -327,13 +358,14 @@ impl SpotThings {
     fn view(&self, _window_id: window::Id) -> Element<'_, Message> {
         let progress = self.anim.progress(self.now);
         let alpha = progress.clamp(0.0, 1.0);
-        let outer_pad = ((1.0 - progress) * 14.0 + 14.0).round() as u16;
+        // 4px grid: 24px -> 16px during open animation
+        let outer_pad = ((1.0 - progress) * 8.0 + 16.0).round() as u16;
 
-        let input = text_input("Search apps and files...", &self.query)
+        let input = text_input("Search", &self.query)
             .id(text_input::Id::new(SEARCH_INPUT_ID))
             .on_input(Message::QueryChanged)
-            .size(22)
-            .padding([6, 0])
+            .size(20)
+            .padding([4, 0])
             .style(move |_theme, _status| text_input::Style {
                 background: Background::Color(Color::TRANSPARENT),
                 border: Border {
@@ -341,48 +373,39 @@ impl SpotThings {
                     color: Color::TRANSPARENT,
                     radius: Radius::from(0.0),
                 },
-                icon: Color::from_rgba(0.62, 0.66, 0.74, alpha),
-                placeholder: Color::from_rgba(0.58, 0.62, 0.70, 0.75 * alpha),
-                value: Color::from_rgba(0.96, 0.97, 0.99, alpha),
-                selection: Color::from_rgba(0.28, 0.52, 0.96, 0.45 * alpha),
+                icon: text_muted(alpha),
+                placeholder: text_muted(alpha),
+                value: text_primary(alpha),
+                selection: Color::from_rgba(0.298, 0.545, 0.961, 0.35 * alpha),
             });
 
         let search_bar = container(
             row![icons::search_icon(alpha), input]
-                .spacing(14)
+                .spacing(12)
                 .align_y(Alignment::Center),
         )
         .width(Length::Fill)
-        .padding([16, 22]);
+        .padding([16, 20]);
 
         let divider = container(text(""))
             .width(Length::Fill)
             .height(1)
             .style(move |_theme| container::Style {
-                background: Some(Background::Color(Color::from_rgba(
-                    1.0,
-                    1.0,
-                    1.0,
-                    0.09 * alpha,
-                ))),
+                background: Some(Background::Color(hairline(alpha))),
                 ..Default::default()
             });
 
         let results_view: Element<'_, Message> = if self.query.trim().is_empty() {
             container(
                 column![
-                    text("Start typing to search apps and files")
-                        .size(15)
-                        .color(Color::from_rgba(0.72, 0.76, 0.84, 0.75 * alpha)),
-                    text(if self.apps.is_empty() {
-                        "Index covers $HOME and mounted NTFS drives"
-                    } else {
-                        "Try \"terminal\", an app name, or any filename"
-                    })
-                    .size(12.5)
-                    .color(Color::from_rgba(0.58, 0.62, 0.70, 0.65 * alpha)),
+                    text("Search apps and files")
+                        .size(14)
+                        .color(text_secondary(alpha)),
+                    text("$HOME and mounted NTFS drives")
+                        .size(12)
+                        .color(text_muted(alpha)),
                 ]
-                .spacing(6)
+                .spacing(4)
                 .align_x(Alignment::Center),
             )
             .width(Length::Fill)
@@ -391,16 +414,12 @@ impl SpotThings {
             .center_y(Length::Fill)
             .into()
         } else if self.results.is_empty() {
-            container(
-                text("No matches found")
-                    .size(15)
-                    .color(Color::from_rgba(0.65, 0.69, 0.76, 0.65 * alpha)),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .into()
+            container(text("No matches").size(14).color(text_muted(alpha)))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .into()
         } else {
             let rows = self
                 .results
@@ -423,108 +442,153 @@ impl SpotThings {
                         }
                     };
 
-                    let badge_label = match &item.kind {
+                    let meta_label = match &item.kind {
                         SearchItemKind::App { .. } => "App".to_owned(),
                         SearchItemKind::File { is_dir: true, .. } => "Folder".to_owned(),
                         SearchItemKind::File { path, .. } => path
                             .extension()
                             .and_then(|e| e.to_str())
-                            .map(|ext| ext.to_ascii_uppercase())
+                            .map(|ext| format!(".{}", ext.to_ascii_lowercase()))
                             .unwrap_or_else(|| "File".to_owned()),
                     };
 
+                    let accent_bar = container(text(""))
+                        .width(Length::Fixed(3.0))
+                        .height(Length::Fixed(20.0))
+                        .style(move |_theme| container::Style {
+                            background: if is_selected {
+                                Some(Background::Color(accent(alpha)))
+                            } else {
+                                None
+                            },
+                            border: Border {
+                                radius: Radius::from(2.0),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        });
+
+                    let mut trailing = row![text(meta_label).size(12).color(text_muted(alpha))]
+                        .spacing(8)
+                        .align_y(Alignment::Center);
+
+                    if is_selected {
+                        trailing = trailing.push(keycap("↵", alpha));
+                    }
+
                     let row_content = row![
+                        accent_bar,
                         icons::file_icon(icon_kind, alpha),
                         column![
-                            text(item.name.clone())
-                                .size(15)
-                                .color(Color::from_rgba(0.95, 0.96, 0.99, alpha)),
+                            text(item.name.clone()).size(14).color(text_primary(alpha)),
                             text(item.subtitle.clone())
-                                .size(11.5)
-                                .color(Color::from_rgba(0.64, 0.68, 0.76, 0.85 * alpha)),
+                                .size(12)
+                                .color(text_secondary(alpha)),
                         ]
                         .spacing(2)
                         .width(Length::Fill),
-                        text(badge_label)
-                            .size(11)
-                            .color(Color::from_rgba(0.60, 0.65, 0.74, 0.75 * alpha)),
+                        trailing,
                     ]
-                    .spacing(14)
+                    .spacing(12)
                     .align_y(Alignment::Center);
 
                     let row_btn = button(row_content)
                         .width(Length::Fill)
-                        .padding([10, 14])
+                        .padding([8, 12])
                         .on_press(Message::ActivateIndex(idx))
-                        .style(move |_theme, _status| button::Style {
-                            background: if is_selected {
+                        .style(move |_theme, status| {
+                            let bg = if is_selected {
+                                Some(Background::Color(surface_raised(alpha)))
+                            } else if matches!(status, button::Status::Hovered) {
                                 Some(Background::Color(Color::from_rgba(
-                                    0.27,
-                                    0.50,
-                                    0.95,
-                                    0.26 * alpha,
+                                    0.137,
+                                    0.137,
+                                    0.145,
+                                    0.55 * alpha,
                                 )))
                             } else {
                                 Some(Background::Color(Color::TRANSPARENT))
-                            },
-                            text_color: Color::from_rgba(0.95, 0.96, 0.99, alpha),
-                            border: Border {
-                                radius: Radius::from(10.0),
-                                width: if is_selected { 1.0 } else { 0.0 },
-                                color: if is_selected {
-                                    Color::from_rgba(0.45, 0.66, 1.0, 0.36 * alpha)
-                                } else {
-                                    Color::TRANSPARENT
+                            };
+
+                            button::Style {
+                                background: bg,
+                                text_color: text_primary(alpha),
+                                border: Border {
+                                    // Nested radius: 16 (card) - 8 (list pad) = 8
+                                    radius: Radius::from(8.0),
+                                    width: if is_selected { 1.0 } else { 0.0 },
+                                    color: if is_selected {
+                                        hairline_strong(alpha)
+                                    } else {
+                                        Color::TRANSPARENT
+                                    },
                                 },
-                            },
-                            ..Default::default()
+                                ..Default::default()
+                            }
                         });
 
                     col.push(row_btn)
                 });
 
-            scrollable(container(rows).padding([10, 14]))
+            scrollable(container(rows).padding([8, 8]))
                 .height(Length::Fill)
                 .into()
         };
 
         let left_status = if self.indexing {
-            format!("{} apps ready  •  Indexing files...", self.apps.len())
+            format!("{} apps · Indexing files", format_count(self.apps.len()))
         } else {
             let mb = self.arena.estimated_bytes() as f64 / (1024.0 * 1024.0);
             format!(
-                "{} apps  •  {} files  •  {:.1} MB",
-                self.apps.len(),
-                self.arena.len(),
+                "{} apps · {} files · {:.1} MB",
+                format_count(self.apps.len()),
+                format_count(self.arena.len()),
                 mb
             )
         };
 
+        let hints = row![
+            row![
+                keycap("↵", alpha),
+                text("Open").size(12).color(text_muted(alpha))
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            row![
+                keycap("Esc", alpha),
+                text("Close").size(12).color(text_muted(alpha))
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            row![
+                keycap("Ctrl", alpha),
+                keycap("Space", alpha),
+                text("Toggle").size(12).color(text_muted(alpha))
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center);
+
         let footer = container(
             row![
                 text(left_status)
-                    .size(11.5)
-                    .color(Color::from_rgba(0.62, 0.66, 0.75, 0.85 * alpha))
+                    .size(12)
+                    .color(text_muted(alpha))
                     .width(Length::Fill),
-                text("↵ Open  •  Esc Close  •  Ctrl+Space Toggle")
-                    .size(11.5)
-                    .color(Color::from_rgba(0.56, 0.60, 0.68, 0.75 * alpha)),
+                hints,
             ]
             .align_y(Alignment::Center),
         )
         .width(Length::Fill)
-        .padding([10, 22]);
+        .padding([12, 20]);
 
         let footer_divider = container(text(""))
             .width(Length::Fill)
             .height(1)
             .style(move |_theme| container::Style {
-                background: Some(Background::Color(Color::from_rgba(
-                    1.0,
-                    1.0,
-                    1.0,
-                    0.07 * alpha,
-                ))),
+                background: Some(Background::Color(hairline(alpha))),
                 ..Default::default()
             });
 
@@ -541,16 +605,11 @@ impl SpotThings {
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_theme| container::Style {
-            background: Some(Background::Color(Color::from_rgba(
-                0.086,
-                0.094,
-                0.118,
-                0.96 * alpha,
-            ))),
+            background: Some(Background::Color(surface_card(alpha))),
             border: Border {
-                color: Color::from_rgba(1.0, 1.0, 1.0, 0.13 * alpha),
+                color: hairline_strong(alpha),
                 width: 1.0,
-                radius: Radius::from(18.0),
+                radius: Radius::from(16.0),
             },
             ..Default::default()
         });
@@ -561,6 +620,34 @@ impl SpotThings {
             .padding(outer_pad)
             .into()
     }
+}
+
+fn keycap<'a>(label: &'a str, alpha: f32) -> Element<'a, Message> {
+    container(text(label).size(11).color(text_secondary(alpha)))
+        .padding([2, 6])
+        .style(move |_theme| container::Style {
+            background: Some(Background::Color(surface_keycap(alpha))),
+            border: Border {
+                color: hairline_strong(alpha),
+                width: 1.0,
+                radius: Radius::from(4.0),
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+fn format_count(n: usize) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
 }
 
 fn activate_item(kind: &SearchItemKind) {
@@ -612,5 +699,13 @@ mod tests {
         assert!((closing.progress(t0 + CLOSE_DURATION) - 0.0).abs() < 0.001);
 
         assert!((AnimState::Open.progress(t0) - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn formats_counts_with_commas() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1234), "1,234");
+        assert_eq!(format_count(505638), "505,638");
     }
 }
