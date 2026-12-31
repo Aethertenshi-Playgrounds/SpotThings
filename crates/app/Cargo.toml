@@ -1,0 +1,8 @@
+[package]
+name = "spotthings-app"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+spotthings-core = { path = "../core" }
+iced.workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "spotthings-core"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+jwalk.workspace = true
+nucleo-matcher.workspace = true
+dirs.workspace = true
