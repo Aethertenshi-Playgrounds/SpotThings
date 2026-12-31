@@ -2150,6 +2150,7 @@ version = "0.1.0"
 dependencies = [
  "iced",
  "spotthings-core",
+ "x11rb",
 ]
 
 [[package]]
