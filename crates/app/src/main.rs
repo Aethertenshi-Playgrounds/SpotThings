@@ -65,13 +65,14 @@ fn main() -> iced::Result {
         .run_with(SpotThings::new)
 }
 
-fn window_settings() -> window::Settings {
+fn window_settings(visible: bool) -> window::Settings {
     window::Settings {
         size: Size::new(880.0, 624.0),
         position: window::Position::Centered,
         decorations: false,
         transparent: true,
         resizable: false,
+        visible,
         level: window::Level::AlwaysOnTop,
         exit_on_close_request: false,
         ..Default::default()
@@ -133,6 +134,8 @@ enum Message {
 
 struct SpotThings {
     window_id: Option<window::Id>,
+    visible: bool,
+    once_mode: bool,
     anim: AnimState,
     now: Instant,
     query: String,
@@ -146,7 +149,8 @@ struct SpotThings {
 
 impl SpotThings {
     fn new() -> (Self, Task<Message>) {
-        let start_hidden = std::env::args().any(|arg| arg == "--hidden");
+        let once_mode = std::env::args().any(|arg| arg == "--once");
+        let start_hidden = !once_mode && std::env::args().any(|arg| arg == "--hidden");
         let force_reindex = std::env::args().any(|arg| arg == "--reindex");
         let now = Instant::now();
         let apps = discover_apps();
@@ -164,12 +168,15 @@ impl SpotThings {
             None => (PathArena::new(), true, spawn_reindex_task()),
         };
 
+        let visible = !start_hidden;
         let state = Self {
             window_id: None,
-            anim: if start_hidden {
-                AnimState::Open
-            } else {
+            visible,
+            once_mode,
+            anim: if visible {
                 AnimState::Opening { started: now }
+            } else {
+                AnimState::Open
             },
             now,
             query: String::new(),
@@ -181,12 +188,8 @@ impl SpotThings {
             indexing,
         };
 
-        let initial_window_task = if start_hidden {
-            Task::none()
-        } else {
-            let (_id, open_task) = window::open(window_settings());
-            open_task.map(Message::WindowOpened)
-        };
+        let (_id, open_task) = window::open(window_settings(visible));
+        let initial_window_task = open_task.map(Message::WindowOpened);
 
         (state, Task::batch([index_task, initial_window_task]))
     }
@@ -221,11 +224,19 @@ impl SpotThings {
                 Task::none()
             }
             Message::Toggle => {
-                if self.window_id.is_none() {
+                if !self.visible {
                     let now = Instant::now();
+                    self.visible = true;
                     self.now = now;
                     self.anim = AnimState::Opening { started: now };
-                    let (id, open_task) = window::open(window_settings());
+                    if let Some(id) = self.window_id {
+                        return Task::batch([
+                            window::change_mode(id, window::Mode::Windowed),
+                            window::gain_focus(id),
+                            text_input::focus(text_input::Id::new(SEARCH_INPUT_ID)),
+                        ]);
+                    }
+                    let (id, open_task) = window::open(window_settings(true));
                     self.window_id = Some(id);
                     open_task.map(Message::WindowOpened)
                 } else {
@@ -234,19 +245,30 @@ impl SpotThings {
                 }
             }
             Message::WindowOpened(id) => {
-                let now = Instant::now();
                 self.window_id = Some(id);
-                self.now = now;
-                self.anim = AnimState::Opening { started: now };
-                text_input::focus(text_input::Id::new(SEARCH_INPUT_ID))
+                if self.visible {
+                    let now = Instant::now();
+                    self.now = now;
+                    self.anim = AnimState::Opening { started: now };
+                    Task::batch([
+                        window::gain_focus(id),
+                        text_input::focus(text_input::Id::new(SEARCH_INPUT_ID)),
+                    ])
+                } else {
+                    window::change_mode(id, window::Mode::Hidden)
+                }
             }
             Message::WindowClosed(id) => {
                 if self.window_id == Some(id) {
                     self.window_id = None;
+                    self.visible = false;
                     self.query.clear();
                     self.results.clear();
                     self.selected = 0;
                     self.anim = AnimState::Open;
+                    if self.once_mode {
+                        return iced::exit();
+                    }
                 }
                 Task::none()
             }
@@ -261,14 +283,17 @@ impl SpotThings {
                     }
                     AnimState::Closing { started } => {
                         if now.saturating_duration_since(started) >= CLOSE_DURATION {
-                            if let Some(id) = self.window_id.take() {
-                                self.query.clear();
-                                self.results.clear();
-                                self.selected = 0;
-                                self.anim = AnimState::Open;
-                                return window::close(id);
-                            }
+                            self.visible = false;
+                            self.query.clear();
+                            self.results.clear();
+                            self.selected = 0;
                             self.anim = AnimState::Open;
+                            if self.once_mode {
+                                return iced::exit();
+                            }
+                            if let Some(id) = self.window_id {
+                                return window::change_mode(id, window::Mode::Hidden);
+                            }
                         }
                         Task::none()
                     }
@@ -311,7 +336,7 @@ impl SpotThings {
                 Task::none()
             }
             Message::Unfocused => {
-                if self.window_id.is_some() && matches!(self.anim, AnimState::Open) {
+                if self.visible && matches!(self.anim, AnimState::Open) {
                     self.begin_close();
                 }
                 Task::none()
@@ -321,7 +346,7 @@ impl SpotThings {
     }
 
     fn begin_close(&mut self) {
-        if self.window_id.is_some() && !matches!(self.anim, AnimState::Closing { .. }) {
+        if self.visible && !matches!(self.anim, AnimState::Closing { .. }) {
             let now = Instant::now();
             self.now = now;
             self.anim = AnimState::Closing { started: now };
@@ -336,33 +361,45 @@ impl SpotThings {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let hotkey_sub = hotkey::subscription().map(|()| Message::Toggle);
+        let hotkey_sub = if self.once_mode {
+            Subscription::none()
+        } else {
+            hotkey::subscription().map(|()| Message::Toggle)
+        };
 
-        let events_sub = event::listen_with(|event, _status, _id| match event {
-            Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-                if modifiers.contains(Modifiers::CTRL) {
+        let events_sub = if self.visible {
+            event::listen_with(|event, _status, _id| match event {
+                Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                    if modifiers.contains(Modifiers::CTRL) {
+                        match key.as_ref() {
+                            Key::Character("q") | Key::Character("Q") => {
+                                return Some(Message::Quit);
+                            }
+                            Key::Character("r") | Key::Character("R") => {
+                                return Some(Message::Reindex);
+                            }
+                            _ => {}
+                        }
+                    }
+
                     match key.as_ref() {
-                        Key::Character("q") | Key::Character("Q") => return Some(Message::Quit),
-                        Key::Character("r") | Key::Character("R") => return Some(Message::Reindex),
-                        _ => {}
+                        Key::Named(Named::Escape) => Some(Message::Hide),
+                        Key::Named(Named::ArrowDown) => Some(Message::SelectNext),
+                        Key::Named(Named::ArrowUp) => Some(Message::SelectPrev),
+                        Key::Named(Named::Enter) => Some(Message::ActivateSelected),
+                        _ => None,
                     }
                 }
-
-                match key.as_ref() {
-                    Key::Named(Named::Escape) => Some(Message::Hide),
-                    Key::Named(Named::ArrowDown) => Some(Message::SelectNext),
-                    Key::Named(Named::ArrowUp) => Some(Message::SelectPrev),
-                    Key::Named(Named::Enter) => Some(Message::ActivateSelected),
-                    _ => None,
-                }
-            }
-            Event::Window(window::Event::Unfocused) => Some(Message::Unfocused),
-            _ => None,
-        });
+                Event::Window(window::Event::Unfocused) => Some(Message::Unfocused),
+                _ => None,
+            })
+        } else {
+            Subscription::none()
+        };
 
         let close_sub = window::close_events().map(Message::WindowClosed);
 
-        let anim_sub = if self.window_id.is_some() && self.anim.is_animating() {
+        let anim_sub = if self.visible && self.anim.is_animating() {
             window::frames().map(Message::Tick)
         } else {
             Subscription::none()
@@ -372,6 +409,12 @@ impl SpotThings {
     }
 
     fn view(&self, _window_id: window::Id) -> Element<'_, Message> {
+        if !self.visible {
+            return container(text(""))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
         let progress = self.anim.progress(self.now);
         let alpha = progress.clamp(0.0, 1.0);
         // 4px grid: 24px -> 16px during open animation
