@@ -241,14 +241,18 @@ impl SpotThings {
                 Task::none()
             }
             Message::ActivateSelected => {
-                if let Some(item) = self.results.get(self.selected) {
+                if !matches!(self.anim, AnimState::Closing { .. })
+                    && let Some(item) = self.results.get(self.selected)
+                {
                     activate_item(&item.kind);
                     self.begin_close();
                 }
                 Task::none()
             }
             Message::ActivateIndex(idx) => {
-                if let Some(item) = self.results.get(idx) {
+                if !matches!(self.anim, AnimState::Closing { .. })
+                    && let Some(item) = self.results.get(idx)
+                {
                     self.selected = idx;
                     activate_item(&item.kind);
                     self.begin_close();
@@ -328,7 +332,6 @@ impl SpotThings {
         let input = text_input("Search apps and files...", &self.query)
             .id(text_input::Id::new(SEARCH_INPUT_ID))
             .on_input(Message::QueryChanged)
-            .on_submit(Message::ActivateSelected)
             .size(22)
             .padding([6, 0])
             .style(move |_theme, _status| text_input::Style {
