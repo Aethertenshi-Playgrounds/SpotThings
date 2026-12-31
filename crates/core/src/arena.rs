@@ -50,6 +50,22 @@ impl PathArena {
         &self.volumes
     }
 
+    pub fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    pub fn names_bytes(&self) -> &[u8] {
+        self.names.as_bytes()
+    }
+
+    pub fn from_parts(volumes: Vec<VolumeInfo>, nodes: Vec<Node>, names: String) -> Self {
+        Self {
+            volumes,
+            nodes,
+            names,
+        }
+    }
+
     pub fn push_node(&mut self, parent: u32, name: &str, is_dir: bool, volume_id: u8) -> Option<u32> {
         let node_id = u32::try_from(self.nodes.len()).ok()?;
         let name_offset = u32::try_from(self.names.len()).ok()?;

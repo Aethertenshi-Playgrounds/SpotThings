@@ -8,17 +8,20 @@ use std::time::{Duration, Instant};
 use iced::border::Radius;
 use iced::event::{self, Event};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
-use iced::widget::{button, column, container, row, scrollable, text, text_input};
+use iced::widget::{button, column, container, mouse_area, row, scrollable, text, text_input};
 use iced::{
-    Alignment, Background, Border, Color, Element, Length, Size, Subscription, Task, Theme, window,
+    Alignment, Background, Border, Color, Element, Length, Shadow, Size, Subscription, Task, Theme,
+    window,
 };
 use spotthings_core::{
     AppEntry, IndexConfig, PathArena, SearchEngine, SearchItemKind, UnifiedResult, build_index,
-    clean_exec_args, discover_apps, discover_roots,
+    clean_exec_args, default_cache_path, discover_apps, discover_roots, load_arena, save_arena,
 };
 
 const SEARCH_INPUT_ID: &str = "spotthings-search-input";
 const MAX_RESULTS: usize = 30;
+const ROW_ESTIMATED_HEIGHT: f32 = 56.0;
+const MAX_LIST_HEIGHT: f32 = 448.0;
 const OPEN_DURATION: Duration = Duration::from_millis(160);
 const CLOSE_DURATION: Duration = Duration::from_millis(120);
 
@@ -114,6 +117,7 @@ impl AnimState {
 enum Message {
     QueryChanged(String),
     IndexReady(PathArena),
+    Reindex,
     Toggle,
     WindowOpened(window::Id),
     WindowClosed(window::Id),
@@ -143,9 +147,22 @@ struct SpotThings {
 impl SpotThings {
     fn new() -> (Self, Task<Message>) {
         let start_hidden = std::env::args().any(|arg| arg == "--hidden");
+        let force_reindex = std::env::args().any(|arg| arg == "--reindex");
         let now = Instant::now();
-        // Reading .desktop entries is fast (~5ms), so apps are searchable immediately.
         let apps = discover_apps();
+
+        let cached_arena = if force_reindex {
+            None
+        } else {
+            default_cache_path()
+                .and_then(|path| load_arena(&path).ok())
+                .filter(|arena| !arena.is_empty())
+        };
+
+        let (arena, indexing, index_task) = match cached_arena {
+            Some(arena) => (arena, false, Task::none()),
+            None => (PathArena::new(), true, spawn_reindex_task()),
+        };
 
         let state = Self {
             window_id: None,
@@ -157,21 +174,12 @@ impl SpotThings {
             now,
             query: String::new(),
             apps,
-            arena: PathArena::new(),
+            arena,
             engine: SearchEngine::new(),
             results: Vec::new(),
             selected: 0,
-            indexing: true,
+            indexing,
         };
-
-        let index_task = Task::perform(
-            async {
-                let roots = discover_roots();
-                let config = IndexConfig::default();
-                build_index(&roots, &config)
-            },
-            Message::IndexReady,
-        );
 
         let initial_window_task = if start_hidden {
             Task::none()
@@ -202,6 +210,14 @@ impl SpotThings {
                 self.arena = arena;
                 self.indexing = false;
                 self.run_search();
+                Task::none()
+            }
+            Message::Reindex => {
+                if !self.indexing {
+                    self.indexing = true;
+                    self.apps = discover_apps();
+                    return spawn_reindex_task();
+                }
                 Task::none()
             }
             Message::Toggle => {
@@ -322,14 +338,14 @@ impl SpotThings {
     fn subscription(&self) -> Subscription<Message> {
         let hotkey_sub = hotkey::subscription().map(|()| Message::Toggle);
 
-        // Listen to all events regardless of `Status` so Escape / Arrows work even
-        // when the focused `text_input` captures keyboard events.
         let events_sub = event::listen_with(|event, _status, _id| match event {
             Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-                if modifiers.contains(Modifiers::CTRL)
-                    && matches!(key.as_ref(), Key::Character("q") | Key::Character("Q"))
-                {
-                    return Some(Message::Quit);
+                if modifiers.contains(Modifiers::CTRL) {
+                    match key.as_ref() {
+                        Key::Character("q") | Key::Character("Q") => return Some(Message::Quit),
+                        Key::Character("r") | Key::Character("R") => return Some(Message::Reindex),
+                        _ => {}
+                    }
                 }
 
                 match key.as_ref() {
@@ -360,6 +376,7 @@ impl SpotThings {
         let alpha = progress.clamp(0.0, 1.0);
         // 4px grid: 24px -> 16px during open animation
         let outer_pad = ((1.0 - progress) * 8.0 + 16.0).round() as u16;
+        let has_query = !self.query.trim().is_empty();
 
         let input = text_input("Search", &self.query)
             .id(text_input::Id::new(SEARCH_INPUT_ID))
@@ -379,247 +396,304 @@ impl SpotThings {
                 selection: Color::from_rgba(0.298, 0.545, 0.961, 0.35 * alpha),
             });
 
+        let search_trailing: Element<'_, Message> = if self.indexing && !has_query {
+            text("Indexing...")
+                .size(12)
+                .color(text_muted(alpha))
+                .into()
+        } else if !has_query {
+            keycap("Esc", alpha)
+        } else {
+            container(text("")).width(Length::Shrink).into()
+        };
+
         let search_bar = container(
-            row![icons::search_icon(alpha), input]
+            row![icons::search_icon(alpha), input, search_trailing]
                 .spacing(12)
                 .align_y(Alignment::Center),
         )
         .width(Length::Fill)
         .padding([16, 20]);
 
-        let divider = container(text(""))
-            .width(Length::Fill)
-            .height(1)
-            .style(move |_theme| container::Style {
-                background: Some(Background::Color(hairline(alpha))),
-                ..Default::default()
-            });
+        let mut card_content = column![search_bar].width(Length::Fill);
 
-        let results_view: Element<'_, Message> = if self.query.trim().is_empty() {
-            container(
-                column![
-                    text("Search apps and files")
-                        .size(14)
-                        .color(text_secondary(alpha)),
-                    text("$HOME and mounted NTFS drives")
-                        .size(12)
-                        .color(text_muted(alpha)),
-                ]
-                .spacing(4)
-                .align_x(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .into()
-        } else if self.results.is_empty() {
-            container(text("No matches").size(14).color(text_muted(alpha)))
+        if has_query {
+            let divider = container(text(""))
                 .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
-                .into()
-        } else {
-            let rows = self
-                .results
-                .iter()
-                .enumerate()
-                .fold(column![].spacing(4), |col, (idx, item)| {
-                    let is_selected = idx == self.selected;
-                    let icon_kind = match &item.kind {
-                        SearchItemKind::App {
-                            is_terminal_app, ..
-                        } => {
-                            if *is_terminal_app {
-                                icons::IconKind::TerminalApp
-                            } else {
-                                icons::IconKind::App
+                .height(1)
+                .style(move |_theme| container::Style {
+                    background: Some(Background::Color(hairline(alpha))),
+                    ..Default::default()
+                });
+            card_content = card_content.push(divider);
+
+            if self.results.is_empty() {
+                let empty = container(text("No matches").size(14).color(text_muted(alpha)))
+                    .width(Length::Fill)
+                    .padding([16, 20]);
+                card_content = card_content.push(empty);
+            } else {
+                let list_height =
+                    ((self.results.len() as f32) * ROW_ESTIMATED_HEIGHT + 16.0).min(MAX_LIST_HEIGHT);
+
+                let rows = self
+                    .results
+                    .iter()
+                    .enumerate()
+                    .fold(column![].spacing(4), |col, (idx, item)| {
+                        let is_selected = idx == self.selected;
+                        let icon_kind = match &item.kind {
+                            SearchItemKind::App {
+                                is_terminal_app, ..
+                            } => {
+                                if *is_terminal_app {
+                                    icons::IconKind::TerminalApp
+                                } else {
+                                    icons::IconKind::App
+                                }
                             }
-                        }
-                        SearchItemKind::File { path, is_dir, .. } => {
-                            icons::classify_file(path, *is_dir)
-                        }
-                    };
+                            SearchItemKind::File { path, is_dir, .. } => {
+                                icons::classify_file(path, *is_dir)
+                            }
+                        };
 
-                    let meta_label = match &item.kind {
-                        SearchItemKind::App { .. } => "App".to_owned(),
-                        SearchItemKind::File { is_dir: true, .. } => "Folder".to_owned(),
-                        SearchItemKind::File { path, .. } => path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|ext| format!(".{}", ext.to_ascii_lowercase()))
-                            .unwrap_or_else(|| "File".to_owned()),
-                    };
+                        let meta_label = match &item.kind {
+                            SearchItemKind::App { .. } => "App".to_owned(),
+                            SearchItemKind::File { is_dir: true, .. } => "Folder".to_owned(),
+                            SearchItemKind::File { path, .. } => path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(|ext| format!(".{}", ext.to_ascii_lowercase()))
+                                .unwrap_or_else(|| "File".to_owned()),
+                        };
 
-                    let accent_bar = container(text(""))
-                        .width(Length::Fixed(3.0))
-                        .height(Length::Fixed(20.0))
-                        .style(move |_theme| container::Style {
-                            background: if is_selected {
-                                Some(Background::Color(accent(alpha)))
-                            } else {
-                                None
-                            },
-                            border: Border {
-                                radius: Radius::from(2.0),
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        });
-
-                    let mut trailing = row![text(meta_label).size(12).color(text_muted(alpha))]
-                        .spacing(8)
-                        .align_y(Alignment::Center);
-
-                    if is_selected {
-                        trailing = trailing.push(keycap("↵", alpha));
-                    }
-
-                    let row_content = row![
-                        accent_bar,
-                        icons::file_icon(icon_kind, alpha),
-                        column![
-                            text(item.name.clone()).size(14).color(text_primary(alpha)),
-                            text(item.subtitle.clone())
-                                .size(12)
-                                .color(text_secondary(alpha)),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill),
-                        trailing,
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center);
-
-                    let row_btn = button(row_content)
-                        .width(Length::Fill)
-                        .padding([8, 12])
-                        .on_press(Message::ActivateIndex(idx))
-                        .style(move |_theme, status| {
-                            let bg = if is_selected {
-                                Some(Background::Color(surface_raised(alpha)))
-                            } else if matches!(status, button::Status::Hovered) {
-                                Some(Background::Color(Color::from_rgba(
-                                    0.137,
-                                    0.137,
-                                    0.145,
-                                    0.55 * alpha,
-                                )))
-                            } else {
-                                Some(Background::Color(Color::TRANSPARENT))
-                            };
-
-                            button::Style {
-                                background: bg,
-                                text_color: text_primary(alpha),
+                        let accent_bar = container(text(""))
+                            .width(Length::Fixed(3.0))
+                            .height(Length::Fixed(20.0))
+                            .style(move |_theme| container::Style {
+                                background: if is_selected {
+                                    Some(Background::Color(accent(alpha)))
+                                } else {
+                                    None
+                                },
                                 border: Border {
-                                    // Nested radius: 16 (card) - 8 (list pad) = 8
-                                    radius: Radius::from(8.0),
-                                    width: if is_selected { 1.0 } else { 0.0 },
-                                    color: if is_selected {
-                                        hairline_strong(alpha)
-                                    } else {
-                                        Color::TRANSPARENT
-                                    },
+                                    radius: Radius::from(2.0),
+                                    ..Default::default()
                                 },
                                 ..Default::default()
-                            }
-                        });
+                            });
 
-                    col.push(row_btn)
+                        let mut trailing =
+                            row![text(meta_label).size(12).color(text_muted(alpha))]
+                                .spacing(8)
+                                .align_y(Alignment::Center);
+
+                        if is_selected {
+                            trailing = trailing.push(keycap("↵", alpha));
+                        }
+
+                        let row_content = row![
+                            accent_bar,
+                            icons::file_icon(icon_kind, alpha),
+                            column![
+                                text(item.name.clone()).size(14).color(text_primary(alpha)),
+                                text(item.subtitle.clone())
+                                    .size(12)
+                                    .color(text_secondary(alpha)),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill),
+                            trailing,
+                        ]
+                        .spacing(12)
+                        .align_y(Alignment::Center);
+
+                        let row_btn = button(row_content)
+                            .width(Length::Fill)
+                            .padding([8, 12])
+                            .on_press(Message::ActivateIndex(idx))
+                            .style(move |_theme, status| {
+                                let bg = if is_selected {
+                                    Some(Background::Color(surface_raised(alpha)))
+                                } else if matches!(status, button::Status::Hovered) {
+                                    Some(Background::Color(Color::from_rgba(
+                                        0.137,
+                                        0.137,
+                                        0.145,
+                                        0.55 * alpha,
+                                    )))
+                                } else {
+                                    Some(Background::Color(Color::TRANSPARENT))
+                                };
+
+                                button::Style {
+                                    background: bg,
+                                    text_color: text_primary(alpha),
+                                    border: Border {
+                                        // Nested radius: 16 (card) - 8 (list pad) = 8
+                                        radius: Radius::from(8.0),
+                                        width: if is_selected { 1.0 } else { 0.0 },
+                                        color: if is_selected {
+                                            hairline_strong(alpha)
+                                        } else {
+                                            Color::TRANSPARENT
+                                        },
+                                    },
+                                    ..Default::default()
+                                }
+                            });
+
+                        col.push(row_btn)
+                    });
+
+                let list = scrollable(container(rows).padding([8, 8]))
+                    .height(Length::Fixed(list_height))
+                    .direction(scrollable::Direction::Vertical(
+                        scrollable::Scrollbar::new()
+                            .width(6)
+                            .margin(2)
+                            .scroller_width(4),
+                    ))
+                    .style(move |_theme, status| {
+                        let scroller_color = match status {
+                            scrollable::Status::Dragged { .. }
+                            | scrollable::Status::Hovered { .. } => {
+                                Color::from_rgba(0.29, 0.29, 0.32, 0.9 * alpha)
+                            }
+                            scrollable::Status::Active => {
+                                Color::from_rgba(0.22, 0.22, 0.25, 0.85 * alpha)
+                            }
+                        };
+
+                        scrollable::Style {
+                            container: container::Style::default(),
+                            vertical_rail: scrollable::Rail {
+                                background: None,
+                                border: Border::default(),
+                                scroller: scrollable::Scroller {
+                                    color: scroller_color,
+                                    border: Border {
+                                        radius: Radius::from(4.0),
+                                        ..Default::default()
+                                    },
+                                },
+                            },
+                            horizontal_rail: scrollable::Rail {
+                                background: None,
+                                border: Border::default(),
+                                scroller: scrollable::Scroller {
+                                    color: Color::TRANSPARENT,
+                                    border: Border::default(),
+                                },
+                            },
+                            gap: None,
+                        }
+                    });
+
+                card_content = card_content.push(list);
+            }
+
+            let left_status = if self.indexing {
+                format!("{} apps · Indexing files", format_count(self.apps.len()))
+            } else {
+                let mb = self.arena.estimated_bytes() as f64 / (1024.0 * 1024.0);
+                format!(
+                    "{} apps · {} files · {:.1} MB",
+                    format_count(self.apps.len()),
+                    format_count(self.arena.len()),
+                    mb
+                )
+            };
+
+            let hints = row![
+                row![
+                    keycap("↵", alpha),
+                    text("Open").size(12).color(text_muted(alpha))
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                row![
+                    keycap("Esc", alpha),
+                    text("Close").size(12).color(text_muted(alpha))
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                row![
+                    keycap("Ctrl", alpha),
+                    keycap("R", alpha),
+                    text("Reindex").size(12).color(text_muted(alpha))
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center);
+
+            let footer = container(
+                row![
+                    text(left_status)
+                        .size(12)
+                        .color(text_muted(alpha))
+                        .width(Length::Fill),
+                    hints,
+                ]
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([12, 20]);
+
+            let footer_divider = container(text(""))
+                .width(Length::Fill)
+                .height(1)
+                .style(move |_theme| container::Style {
+                    background: Some(Background::Color(hairline(alpha))),
+                    ..Default::default()
                 });
 
-            scrollable(container(rows).padding([8, 8]))
-                .height(Length::Fill)
-                .into()
-        };
+            card_content = card_content.push(footer_divider).push(footer);
+        }
 
-        let left_status = if self.indexing {
-            format!("{} apps · Indexing files", format_count(self.apps.len()))
-        } else {
-            let mb = self.arena.estimated_bytes() as f64 / (1024.0 * 1024.0);
-            format!(
-                "{} apps · {} files · {:.1} MB",
-                format_count(self.apps.len()),
-                format_count(self.arena.len()),
-                mb
-            )
-        };
-
-        let hints = row![
-            row![
-                keycap("↵", alpha),
-                text("Open").size(12).color(text_muted(alpha))
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-            row![
-                keycap("Esc", alpha),
-                text("Close").size(12).color(text_muted(alpha))
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-            row![
-                keycap("Ctrl", alpha),
-                keycap("Space", alpha),
-                text("Toggle").size(12).color(text_muted(alpha))
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(16)
-        .align_y(Alignment::Center);
-
-        let footer = container(
-            row![
-                text(left_status)
-                    .size(12)
-                    .color(text_muted(alpha))
-                    .width(Length::Fill),
-                hints,
-            ]
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([12, 20]);
-
-        let footer_divider = container(text(""))
+        let card = container(card_content)
             .width(Length::Fill)
-            .height(1)
+            .height(Length::Shrink)
             .style(move |_theme| container::Style {
-                background: Some(Background::Color(hairline(alpha))),
+                background: Some(Background::Color(surface_card(alpha))),
+                border: Border {
+                    color: hairline_strong(alpha),
+                    width: 1.0,
+                    radius: Radius::from(16.0),
+                },
+                shadow: Shadow::default(),
                 ..Default::default()
             });
 
-        let card = container(
-            column![
-                search_bar,
-                divider,
-                results_view,
-                footer_divider,
-                footer,
-            ]
-            .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_theme| container::Style {
-            background: Some(Background::Color(surface_card(alpha))),
-            border: Border {
-                color: hairline_strong(alpha),
-                width: 1.0,
-                radius: Radius::from(16.0),
-            },
-            ..Default::default()
-        });
+        // Click transparent space below the compact card to dismiss
+        let dismiss_area = mouse_area(container(text("")).width(Length::Fill).height(Length::Fill))
+            .on_press(Message::Hide);
 
-        container(card)
+        container(column![card, dismiss_area].height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(outer_pad)
             .into()
     }
+}
+
+fn spawn_reindex_task() -> Task<Message> {
+    Task::perform(
+        async {
+            let roots = discover_roots();
+            let config = IndexConfig::default();
+            let arena = build_index(&roots, &config);
+            if let Some(path) = default_cache_path()
+                && let Err(err) = save_arena(&arena, &path)
+            {
+                eprintln!("spotthings: failed to save index cache: {err}");
+            }
+            arena
+        },
+        Message::IndexReady,
+    )
 }
 
 fn keycap<'a>(label: &'a str, alpha: f32) -> Element<'a, Message> {

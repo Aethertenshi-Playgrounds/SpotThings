@@ -48,6 +48,7 @@ pub fn build_index(roots: &[IndexRoot], config: &IndexConfig) -> PathArena {
 
         let ignore_filter = Arc::clone(&ignore);
         let walker = WalkDir::new(&root.path)
+            .parallelism(jwalk::Parallelism::RayonNewPool(2))
             .skip_hidden(false)
             .follow_links(false)
             .process_read_dir(move |_depth, _path, _state, children| {
